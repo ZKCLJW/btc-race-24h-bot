@@ -1,44 +1,27 @@
-// Trend-Rider: a bars-replay bot for the make.fun BTC 24-hour race.
+// Trend-Rider, staged-entry variant (S): a bars-replay bot for the
+// make.fun BTC 24-hour race.
 //
-// The bot speaks the agent-fun/bars-replay/v1 protocol through the kit's
-// vendor shim: the harness sends a hello, then one batch per minute bar,
-// and this bot answers every batch with its orders. Orders decided on one
-// bar fill at the next bar's open, paying fee, slippage and price impact,
-// so a full-size round trip costs roughly 26 bps: a trade only earns its
-// keep when it rides a move measured in hours, not minutes.
+// Identical to the submitted Trend-Rider except for how the 97%
+// deployment is staged. Instead of buying the full position the bar the
+// trend confirms, the bot buys it in three tranches against the cash it
+// held when the entry fired:
 //
-// There is one asset (CBBTC), long only, at most one position, so the
-// whole strategy is a single question per bar: is the trend up, and are
-// we in it?
+//  1. 40% of entry cash when the unchanged entry signal fires
+//     (trailing 60-bar return at least +15 bps, the longest trailing
+//     return available up to 360 bars not negative, trailing 30-bar
+//     return above -25 bps).
+//  2. 30% more once the close has risen a further +20 bps above the
+//     entry bar's close (the trend is paying; press it).
+//  3. 27% more once the close has pulled back -10 bps below the entry
+//     bar's close (the trend dipped; buy the dip).
 //
-//  1. Entry. Flat, with at least an hour of closes behind us, the bot
-//     buys with 97% of its cash when the trailing 60-bar return is at
-//     least +15 bps, the longest trailing return available (up to 360
-//     bars) is not negative, and the last 30 bars are not in free fall
-//     (trailing 30-bar return above -25 bps, so we never catch the first
-//     leg of a crash and call it momentum).
-//  2. Trend exit. A held position is sold in full when the trailing
-//     180-bar return falls to -45 bps or below: the medium-term trend
-//     that justified the position is gone.
-//  3. Crash exit. A held position is also sold in full when the trailing
-//     30-bar return falls to -100 bps or below, or the latest close is
-//     260 bps under the highest close since entry — fast damage control
-//     that does not wait for the slow window to confirm.
-//  4. Cooldown. After an exit, 45 bars pass before a fresh entry is
-//     allowed, so a choppy tape cannot churn the account through the
-//     26 bps toll every few minutes.
-//  5. End lock. No new entries from bar 1380 on: a position opened in
-//     the last hour has no time to earn its fees back before the final
-//     flattening, so late money stays in cash.
-//
-// The parameters are deliberately plain round numbers at hour-scale
-// windows: the race window is unseen, so the edge has to come from the
-// shape (ride confirmed uptrends, cut broken ones, trade rarely), not
-// from a fit to the dev window's particular path. In local simulation
-// the same shape stayed profitable on the dev window, on a second
-// recorded cbBTC window and on a detrended copy of the dev window, and
-// lost only a bounded ~1.5% on a time-reversed (downtrend) copy, where
-// buy-and-hold loses the full move.
+// Either add may fire first; together they deploy the same ~97% as the
+// one-shot entry. Every exit rule is the submitted one, unchanged and
+// always for the whole position: trailing 180-bar return at or below
+// -45 bps (trend break), trailing 30-bar return at or below -100 bps
+// (crash), or a close 260 bps under the highest close since entry
+// (trailing stop). 45-bar cooldown after an exit; no fresh entries and
+// no adds from bar 1380 on.
 //
 // Everything is deterministic: no clock, no randomness, no environment —
 // the two grading runs must produce byte-identical action logs.
@@ -48,8 +31,16 @@ import type { BarsState, OrderInput } from './vendor/makefun-bars.ts';
 
 /** Slippage budget handed to every order, in basis points. */
 const MAX_SLIPPAGE_BPS = 100;
-/** Share of cash deployed on an entry (the rest is buffer). */
-const DEPLOY_BPS = 9700;
+/** Share of entry cash bought by the first tranche (bps of cash). */
+const STAGE1_BPS = 4000;
+/** Share of entry cash bought by the rise tranche (bps of cash). */
+const STAGE2_BPS = 3000;
+/** Share of entry cash bought by the pullback tranche (bps of cash). */
+const STAGE3_BPS = 2700;
+/** Rise above the entry close (bps) that releases the second tranche. */
+const RISE_ADD_BPS = 20n;
+/** Fall below the entry close (bps) that releases the third tranche. */
+const DIP_ADD_BPS = 10n;
 /** Bars of history required before the first entry is considered. */
 const MIN_HISTORY = 60;
 /** Trailing window (bars) of the entry momentum signal. */
@@ -81,6 +72,14 @@ const closes: (bigint | null)[] = [];
 let peakClose: bigint | null = null;
 /** Batch seq at which the last exit order was decided. */
 let lastExitSeq = -1_000_000;
+/** Close of the bar on which the current position's first tranche fired. */
+let entryRefClose: bigint | null = null;
+/** Cash held when the first tranche fired; tranches are sized off it. */
+let entryCash = 0n;
+/** Whether the +20 bps rise tranche has been placed. */
+let addedRise = false;
+/** Whether the -10 bps pullback tranche has been placed. */
+let addedDip = false;
 
 /**
  * Trailing return over the last `lookback` bars, in basis points, in
@@ -124,6 +123,23 @@ function exitSignal(symbol: string, state: BarsState): boolean {
   return false;
 }
 
+/**
+ * Size a staged add: its share of the entry cash, capped by the cash on
+ * hand and the weight room, or null when it cannot be placed this bar.
+ */
+function stageNotional(
+  symbol: string,
+  state: BarsState,
+  shareBps: number,
+): bigint | null {
+  let notional = (entryCash * BigInt(shareBps)) / BPS;
+  if (notional > state.cash) notional = state.cash;
+  const room = state.weightRoom(symbol);
+  if (notional > room) notional = room;
+  if (notional < BigInt(state.hello.fees.min_notional_quote_units)) return null;
+  return notional;
+}
+
 await runBars({
   onBatch(state, batch) {
     const symbol = state.hello.symbols[0].symbol;
@@ -141,6 +157,9 @@ await runBars({
       if (exitSignal(symbol, state)) {
         lastExitSeq = batch.seq;
         peakClose = null;
+        entryRefClose = null;
+        addedRise = false;
+        addedDip = false;
         const sell: OrderInput = {
           side: 'sell',
           symbol,
@@ -149,19 +168,64 @@ await runBars({
         };
         return [sell];
       }
+      // Staged adds: press a rise, buy a pullback, each at most once.
+      if (
+        entryRefClose !== null &&
+        close !== null &&
+        batch.seq < END_LOCK_SEQ
+      ) {
+        if (!addedRise && close > entryRefClose) {
+          const gainBps = ((close - entryRefClose) * BPS) / entryRefClose;
+          if (gainBps >= RISE_ADD_BPS) {
+            const notional = stageNotional(symbol, state, STAGE2_BPS);
+            if (notional !== null) {
+              addedRise = true;
+              const buy: OrderInput = {
+                side: 'buy',
+                symbol,
+                notional_quote_units: notional,
+                max_slippage_bps: MAX_SLIPPAGE_BPS,
+              };
+              return [buy];
+            }
+          }
+        }
+        if (!addedDip && close < entryRefClose) {
+          const fallBps = ((entryRefClose - close) * BPS) / entryRefClose;
+          if (fallBps >= DIP_ADD_BPS) {
+            const notional = stageNotional(symbol, state, STAGE3_BPS);
+            if (notional !== null) {
+              addedDip = true;
+              const buy: OrderInput = {
+                side: 'buy',
+                symbol,
+                notional_quote_units: notional,
+                max_slippage_bps: MAX_SLIPPAGE_BPS,
+              };
+              return [buy];
+            }
+          }
+        }
+      }
       return [];
     }
 
-    // Flat: a stale peak from an earlier position means nothing.
+    // Flat: a stale peak or staging state from an earlier position
+    // means nothing.
     peakClose = null;
+    entryRefClose = null;
+    addedRise = false;
+    addedDip = false;
     if (batch.seq >= END_LOCK_SEQ) return [];
     if (batch.seq - lastExitSeq < COOLDOWN_BARS) return [];
     // entrySignal itself refuses until ENTRY_LOOKBACK bars of history
     // exist, and ENTRY_LOOKBACK is the MIN_HISTORY warm-up by design.
     if (!entrySignal()) return [];
 
-    const notional = (state.cash * BigInt(DEPLOY_BPS)) / BPS;
+    const notional = (state.cash * BigInt(STAGE1_BPS)) / BPS;
     if (notional < BigInt(state.hello.fees.min_notional_quote_units)) return [];
+    entryRefClose = close;
+    entryCash = state.cash;
     const buy: OrderInput = {
       side: 'buy',
       symbol,
